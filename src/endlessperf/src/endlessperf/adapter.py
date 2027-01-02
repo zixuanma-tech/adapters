@@ -13,13 +13,22 @@ TEMPLATE = Path(__file__).with_name("task-template")
 
 class EndlessPerfAdapter:
     def __init__(
-        self, output_dir, source=None, task_ids=None, limit=None, overwrite=False
+        self,
+        output_dir,
+        source=None,
+        task_ids=None,
+        limit=None,
+        overwrite=False,
+        instructions_dir=None,
     ):
         self.output_dir = Path(output_dir)
         self.source = source
         self.task_ids = task_ids
         self.limit = limit
         self.overwrite = overwrite
+        self.instructions_dir = (
+            Path(instructions_dir) if instructions_dir is not None else None
+        )
 
     def run(self):
         with release(self.source) as root:
@@ -47,10 +56,19 @@ class EndlessPerfAdapter:
                 with tempfile.TemporaryDirectory(dir=self.output_dir) as tmp:
                     staged = Path(tmp) / tid
                     self.generate(root, cpb, tid, staged)
+                    if self.instructions_dir is not None:
+                        self._apply_instruction(tid, staged / "instruction.md")
                     if dest.exists():
                         dest.rename(Path(tmp) / "old")
                     staged.rename(dest)
                 print(dest)
+
+    def _apply_instruction(self, tid, target):
+        rendered = (self.instructions_dir / tid / "instruction.md").read_bytes()
+        problem = target.read_text(encoding="utf-8").strip()
+        if problem not in rendered.decode("utf-8").replace("\r\n", "\n"):
+            raise ValueError(f"{tid}: rendered instruction must include problem.md")
+        target.write_bytes(rendered)
 
     @staticmethod
     def generate(root, cpb, tid, dest):

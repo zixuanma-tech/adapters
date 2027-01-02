@@ -1,12 +1,21 @@
 import json
 import os
+import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 from harbor.models.job.config import JobConfig
+from harbor.models.task.config import TaskConfig, VerifierEnvironmentMode
 from harbor.models.task.task import Task
+from harbor.trial.network_policy import (
+    add_inference_hosts,
+    inference_endpoint_host,
+    resolve_trial_network_plan,
+)
 
 from endlessperf.adapter import EndlessPerfAdapter
 from endlessperf.aggregate import aggregate
@@ -15,6 +24,7 @@ from endlessperf.verifier import failure_ratio, make_plan, rewards
 
 
 class ReleaseTests(unittest.TestCase):
+    @patch.dict(os.environ, CPB_AMD_INTERFERENCE_THR="")
     def test_full_release(self):
         source = os.getenv("ENDLESSPERF_SOURCE")
         with tempfile.TemporaryDirectory() as tmp, release(source) as root:
@@ -31,7 +41,13 @@ class ReleaseTests(unittest.TestCase):
             for tid in ids:
                 with self.subTest(task=tid):
                     src, dest = root / "tasks" / tid, output / tid
-                    self.assertEqual(Task(dest).name, f"endlessperf/{tid}")
+                    generated = Task(dest)
+                    self.assertEqual(generated.name, f"endlessperf/{tid}")
+                    self.assertEqual(generated.config.agent.timeout_sec, 7200)
+                    self.assertEqual(generated.config.agent.network_mode, "no-network")
+                    self.assertFalse(
+                        (dest / "environment/docker-compose.yaml").exists()
+                    )
                     self.assertEqual(
                         (dest / "instruction.md").read_bytes(),
                         (src / "problem.md").read_bytes(),
@@ -60,6 +76,8 @@ class ReleaseTests(unittest.TestCase):
                         smt_offset=128,
                     )
                     workloads += len(plan["workloads"])
+                    self.assertEqual(plan["pairs"], 8)
+                    self.assertIsNone(plan["interference"]["thr"])
                     self.assertEqual("corpus" in plan, tid not in data["nofuzz"])
                     if "corpus" in plan:
                         self.assertEqual(len(plan["corpus"]["digest"]), 4)
@@ -127,9 +145,47 @@ class ReleaseTests(unittest.TestCase):
             yaml.safe_load(Path("run_endlessperf.yaml").read_text())
         )
         self.assertEqual(config.agents[0].name, "oracle")
+        self.assertEqual(config.verifier.kwargs["pairs"], 8)
         self.assertEqual(
             config.verifier.import_path, "endlessperf.verifier:EndlessPerfVerifier"
         )
+
+    def test_standalone_verifier_rejects_unscored_tasks(self):
+        script = Path("src/endlessperf/task-template/tests/test.sh").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            result = subprocess.run(
+                ["bash", "-s"],
+                check=False,
+                input=script.replace("/logs/verifier", tmp),
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("run_endlessperf.yaml", result.stderr)
+            self.assertEqual(list(Path(tmp).glob("reward.*")), [])
+
+    def test_model_network_policy(self):
+        job = yaml.safe_load(Path("run_endlessperf.yaml").read_text())
+        job["agents"] = [{"name": "claude-code", "model_name": "anthropic/example"}]
+        config = JobConfig.model_validate(job)
+        template = Path("src/endlessperf/task-template/task.toml").read_text()
+        task = template.format(
+            tid="example", language="C", track="api", revision="test"
+        )
+        plan = resolve_trial_network_plan(
+            TaskConfig.model_validate(tomllib.loads(task)),
+            config.agents[0],
+            config.environment,
+            config.verifier,
+            None,
+            verifier_mode=VerifierEnvironmentMode.SHARED,
+        )
+        self.assertEqual(plan.agent_env_baseline.network_mode, "public")
+        self.assertEqual(plan.agent_phase.network_mode, "no-network")
+        host = inference_endpoint_host("https://model.example.org:8443/v1")
+        policy = add_inference_hosts(plan.agent_phase, [host])
+        self.assertEqual(policy.allowed_hosts, ["model.example.org"])
 
     def test_aggregate(self):
         row = {"ratio": 1, "reward": 1}

@@ -10,6 +10,11 @@ def main():
     parser.add_argument(
         "--source", type=Path, help="Local Git repository containing the release"
     )
+    parser.add_argument(
+        "--instructions-dir",
+        type=Path,
+        help="Read rendered prompts from <dir>/<task-id>/instruction.md for parity",
+    )
     parser.add_argument("--limit", type=int)
     parser.add_argument("--task-ids", nargs="+")
     parser.add_argument("--overwrite", action="store_true")

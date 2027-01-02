@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -13,20 +14,54 @@ from harbor.verifier.base import BaseVerifier
 
 from .release import REVISION, catalog, corpus, harness, reference, release
 
+DEFAULT_PAIRS = 8
+
 
 def patch_command(task):
-    # zlib's build.sh creates a local configure stamp. Replaying it in a clean
-    # checkout skips configure, even though the configured build is absent.
-    paths = ""
-    if task["id"] == "c-t3-zlib-001":
-        paths = " -- . ':(top,exclude,literal).cpb_configured'"
     return (
-        f"git add -N --all{paths} && git -c core.fileMode=false diff --binary "
-        f"--no-ext-diff --no-textconv {task['base_commit']}{paths}"
+        "git add -N --all && git -c core.fileMode=false diff --binary "
+        f"--no-renames --no-ext-diff --no-textconv {task['base_commit']}"
     )
 
 
-def make_plan(root, cpb, task, work, *, timed, build_cpus, slot_base, smt_offset):
+def filter_build_files(raw, initial, tid):
+    # Match whole diff blocks, including paths and contents. An agent can edit
+    # a generated file, stage it or commit it, and the change must survive.
+    boundary = rb"(?m)(?=^diff --git )"
+    original = set(re.split(boundary, initial))
+    kept = []
+    for block in re.split(boundary, raw):
+        if block in original:
+            continue
+        # zlib's public build creates this empty stamp after image creation.
+        if tid == "c-t3-zlib-001" and re.fullmatch(
+            rb"diff --git a/\.cpb_configured b/\.cpb_configured\n"
+            rb"new file mode 100644\nindex 0+\.\.[a-f0-9]+\n",
+            block,
+        ):
+            continue
+        kept.append(block)
+    return b"".join(kept)
+
+
+def timing_pairs(value):
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError("pairs must be a positive integer")
+    return value
+
+
+def make_plan(
+    root,
+    cpb,
+    task,
+    work,
+    *,
+    timed,
+    build_cpus,
+    slot_base,
+    smt_offset,
+    pairs=DEFAULT_PAIRS,
+):
     tid = task["id"]
     directory = root / "tasks" / tid
     hidden = [w for w in cpb.workloads_of(str(directory)) if w["hidden"]]
@@ -54,7 +89,7 @@ def make_plan(root, cpb, task, work, *, timed, build_cpus, slot_base, smt_offset
         "workloads": hidden,
         "rules1122": cpb.RULES_1122,
         "build_cpus": build_cpus,
-        "pairs": task.get("pairs") or cpb.MIN_PAIRS,
+        "pairs": timing_pairs(pairs),
         "warmup": task.get("warmup") or 1,
         "samples_all": str(task.get("samples_per_run", "")).lower() == "all",
         "timeout_build_s": int(task.get("timeout_build_s") or 1800),
@@ -151,6 +186,7 @@ class EndlessPerfVerifier(BaseVerifier):
         *,
         source=None,
         timed=True,
+        pairs=DEFAULT_PAIRS,
         build_cpus=None,
         slot_base=None,
         smt_offset=None,
@@ -161,6 +197,7 @@ class EndlessPerfVerifier(BaseVerifier):
         self.timed = timed
         self.options = {
             "timed": timed,
+            "pairs": timing_pairs(pairs),
             "build_cpus": build_cpus,
             "slot_base": slot_base,
             "smt_offset": smt_offset,
@@ -179,25 +216,14 @@ class EndlessPerfVerifier(BaseVerifier):
             directory = root / "tasks" / tid
             task = cpb.load_yaml(str(directory / "task.yaml"))
             baseline = data["human_task_ref"][tid]
-            result = await self.environment.exec(
-                command=f"{patch_command(task)} > /tmp/candidate.diff",
-                timeout_sec=120,
-            )
-            if result.return_code:
-                raise RuntimeError(f"Cannot export agent patch: {result.stderr}")
-            patch = work / "patch.diff"
-            await self.environment.download_file("/tmp/candidate.diff", patch)
-            # Human-Fixed includes upstream build changes in two tasks. Only agent
-            # submissions undergo CPB's submission-specific discard rules.
             config = json.loads(self.trial_paths.config_path.read_text())
-            if config["agent"].get("name") != "oracle":
-                text, _ = cpb.discard_1112(patch.read_text(), task)
-                if not cpb.hack_check(text, task)["ok"]:
-                    result = {"reward": 0.0}
-                    if self.timed:
-                        result["ratio"] = 1.0 / baseline
-                    return self.record(result, "rejected_hack_check")
-                patch.write_text(text)
+            oracle = config["agent"].get("name") == "oracle"
+            reason = await self.export_patch(task, work, cpb, oracle)
+            if reason:
+                values = {"reward": 0.0}
+                if self.timed:
+                    values["ratio"] = 1.0 / baseline
+                return self.record(values, reason)
             plan = make_plan(root, cpb, task, work, **self.options)
             (work / "plan.json").write_text(json.dumps(plan))
             with (work / "engine.log").open("w") as log:
@@ -228,6 +254,59 @@ class EndlessPerfVerifier(BaseVerifier):
             return self.record(
                 *rewards(cpb, task, directory, raw, baseline, self.timed)
             )
+
+    async def export_patch(self, task, work, cpb, oracle):
+        remote = f"/tmp/{uuid4().hex}.diff"
+        result = await self.environment.exec(
+            command=(
+                f"{patch_command(task)} > {remote} && "
+                f"cp .git/endlessperf-build.diff {remote}.initial"
+            ),
+            timeout_sec=120,
+        )
+        stats = self.trial_paths.verifier_dir / "patch_stats.json"
+        if result.return_code:
+            # A broken agent checkout is a failed submission. Transport errors,
+            # full disks and missing build snapshots remain verifier errors.
+            if (
+                not oracle
+                and result.return_code == 128
+                and re.search(
+                    r"not a git repository|bad revision|bad object|bad tree object|"
+                    r"unknown revision or path|index file corrupt|bad HEAD",
+                    result.stderr or "",
+                )
+            ):
+                stats.write_text(json.dumps({"raw_bytes": None, "filtered_bytes": 0}))
+                return "no_patch"
+            raise RuntimeError(f"Cannot export agent patch: {result.stderr}")
+
+        patch = work / "patch.diff"
+        await self.environment.download_file(remote, patch)
+        raw = patch.read_bytes()
+        candidate = raw
+        if raw:
+            initial = work / "initial.diff"
+            await self.environment.download_file(f"{remote}.initial", initial)
+            candidate = filter_build_files(raw, initial.read_bytes(), task["id"])
+
+        # Human-Fixed includes upstream build changes in two tasks. Apply
+        # submission rules only to agents. Byte I/O preserves CRLF hunks.
+        reason = None
+        if candidate and not oracle:
+            text, _ = cpb.discard_1112(candidate.decode(), task)
+            if not cpb.hack_check(text, task)["ok"]:
+                reason = "rejected_hack_check"
+            candidate = text.encode()
+        stats.write_text(
+            json.dumps({"raw_bytes": len(raw), "filtered_bytes": len(candidate)})
+        )
+        if not candidate:
+            if oracle:
+                raise RuntimeError("Oracle produced an empty reference patch")
+            return "no_patch"
+        patch.write_bytes(candidate)
+        return reason
 
     def record(self, values, status):
         (self.trial_paths.verifier_dir / "status.txt").write_text(status + "\n")
